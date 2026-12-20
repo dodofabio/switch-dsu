@@ -1,17 +1,18 @@
-name: Compiler le .nro
+name: Compiler Switch GamePad
 
 on:
   push:
   workflow_dispatch:
 
 jobs:
-  build:
+  switch:
+    name: Homebrew Switch (.nro)
     runs-on: ubuntu-latest
     container: devkitpro/devkita64:latest
     steps:
       - uses: actions/checkout@v4
-      - name: Bibliotheque JPEG
-        run: dkp-pacman -S --noconfirm --needed switch-libjpeg-turbo
+      - name: Bibliotheques (JPEG, FFmpeg)
+        run: dkp-pacman -Sy --noconfirm --needed switch-pkg-config switch-libjpeg-turbo switch-ffmpeg
       - name: Compilation
         run: make -C switch-dsu
       - name: Publier le .nro
@@ -19,3 +20,27 @@ jobs:
         with:
           name: switch-dsu
           path: switch-dsu/switch-dsu.nro
+
+  pc:
+    name: Compagnon PC (.exe)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Dependances
+        env:
+          VGAMEPAD_SKIP_VIGEMBUS_INSTALL: 'true'
+        run: pip install pyinstaller -r switch-dsu/pc/requirements.txt
+      - name: Construire les .exe
+        run: |
+          pyinstaller --noconfirm --onefile --noconsole --name SwitchGamePad --collect-all av --collect-all vgamepad --collect-all _sounddevice_data --hidden-import pystray._win32 switch-dsu/pc/switch_gamepad.py
+          pyinstaller --noconfirm --onefile --console --name SwitchGamePad-console --collect-all av --collect-all vgamepad --collect-all _sounddevice_data --hidden-import pystray._win32 switch-dsu/pc/switch_gamepad.py
+      - name: Publier les .exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: SwitchGamePad-PC
+          path: |
+            dist/SwitchGamePad.exe
+            dist/SwitchGamePad-console.exe
