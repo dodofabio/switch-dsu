@@ -1,0 +1,6 @@
+av
+numpy
+pillow
+sounddevice
+pystray
+vgamepad
