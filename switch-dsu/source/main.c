@@ -2,6 +2,7 @@
 // - Manette (boutons, sticks, gyroscope) : protocole DSU en UDP, port 26760.
 // - Ecran du GamePad : images JPEG recues du PC en TCP, port 26761 (programme compagnon).
 // - Tactile : les touchers sont renvoyes au PC, qui les transforme en clics dans la fenetre du GamePad.
+// - L3 + R3 : bascule entre l'ecran du GamePad et l'ecran TV de Cemu.
 
 #include <switch.h>
 #include <stdio.h>
@@ -26,6 +27,14 @@
 #define MSG_VERSION	0x100000
 #define MSG_PORTS	0x100001
 #define MSG_DATA	0x100002
+
+// Messages envoyes au programme compagnon (6 octets : type, valeur, x, y).
+#define PC_MSG_TOUCH	1
+#define PC_MSG_VIEW	2
+
+// Vue affichee sur la Switch.
+#define VIEW_GAMEPAD	0
+#define VIEW_TV		1
 
 #define SCREEN_W	1280
 #define SCREEN_H	720
@@ -56,6 +65,7 @@ static volatile bool	g_frame_ready = false;	// une nouvelle image attend d'etre 
 static volatile bool	g_running = true;	// passe a false pour arreter le fil video
 static volatile int	g_video_client = -1;	// connexion TCP avec le programme compagnon
 static volatile u32	g_frames_received = 0;
+static volatile bool	g_new_companion = false;	// le compagnon vient de se (re)connecter
 
 static u32 crc_table[256];
 
@@ -203,6 +213,7 @@ static void video_thread(void *arg)
 			continue;
 		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes));
 		g_video_client = fd;
+		g_new_companion = true;
 
 		for (;;) {
 			u8 hdr[4];
@@ -243,18 +254,30 @@ static void video_thread(void *arg)
 	close(listen_fd);
 }
 
-// Envoie un evenement tactile au PC : type, etat (1 = appuye), x, y (ecran 1280x720).
-static void send_touch(bool down, u32 x, u32 y)
+// Envoie un message de 6 octets au PC : type, valeur, x, y.
+static void send_pc_message(u8 type, u8 value, u16 x, u16 y)
 {
 	int fd = g_video_client;
 	if (fd < 0)
 		return;
 	u8 msg[6];
-	msg[0] = 1;
-	msg[1] = down ? 1 : 0;
-	put_u16(msg + 2, (u16)x);
-	put_u16(msg + 4, (u16)y);
+	msg[0] = type;
+	msg[1] = value;
+	put_u16(msg + 2, x);
+	put_u16(msg + 4, y);
 	send(fd, msg, sizeof(msg), 0);
+}
+
+// Evenement tactile : etat (1 = appuye), position sur l'ecran 1280x720.
+static void send_touch(bool down, u32 x, u32 y)
+{
+	send_pc_message(PC_MSG_TOUCH, down ? 1 : 0, (u16)x, (u16)y);
+}
+
+// Demande au PC d'envoyer l'ecran du GamePad ou l'ecran TV.
+static void send_view(u8 view)
+{
+	send_pc_message(PC_MSG_VIEW, view, 0, 0);
 }
 
 int main(int argc, char **argv)
@@ -323,7 +346,8 @@ int main(int argc, char **argv)
 		printf("sur le PC avec l'IP ci-dessus. L'image remplacera\n");
 		printf("ce texte des la premiere image recue.\n");
 	}
-	printf("\nQuitter : appuyer sur + et - en meme temps.\n");
+	printf("\nL3 + R3 : basculer entre l'ecran du GamePad et l'ecran TV.\n");
+	printf("Quitter : appuyer sur + et - en meme temps.\n");
 
 	Client clients[MAX_CLIENTS];
 	memset(clients, 0, sizeof(clients));
@@ -345,11 +369,35 @@ int main(int argc, char **argv)
 	bool touch_was_down = false;
 	u32 touch_last_x = 0, touch_last_y = 0;
 
+	// Vue affichee, et etat du raccourci L3 + R3 au tour precedent (pour ne basculer qu'une fois par appui).
+	u8 view = VIEW_GAMEPAD;
+	bool view_combo_was_down = false;
+
 	while (appletMainLoop()) {
 		padUpdate(&pad);
 		u64 held = padGetButtons(&pad);
 		if ((held & HidNpadButton_Plus) && (held & HidNpadButton_Minus))
 			break;
+
+		// Nouveau compagnon : il commence toujours sur l'ecran du GamePad.
+		if (g_new_companion) {
+			g_new_companion = false;
+			view = VIEW_GAMEPAD;
+		}
+
+		// L3 + R3 : bascule de vue. Ces deux boutons ne sont pas transmis a Cemu pendant le raccourci.
+		bool view_combo = (held & HidNpadButton_StickL) && (held & HidNpadButton_StickR);
+		if (view_combo && !view_combo_was_down) {
+			if (touch_was_down) {
+				send_touch(false, touch_last_x, touch_last_y);	// relache un clic en cours
+				touch_was_down = false;
+			}
+			view = (view == VIEW_GAMEPAD) ? VIEW_TV : VIEW_GAMEPAD;
+			send_view(view);
+		}
+		view_combo_was_down = view_combo;
+		if (view_combo)
+			held &= ~(u64)(HidNpadButton_StickL | HidNpadButton_StickR);
 
 		u64 t = now_ns();
 
@@ -427,8 +475,8 @@ int main(int argc, char **argv)
 		memset(&touch, 0, sizeof(touch));
 		hidGetTouchScreenStates(&touch, 1);
 
-		// 3) Tactile -> PC (clics dans la fenetre du GamePad).
-		bool touch_down = touch.count > 0;
+		// 3) Tactile -> PC (clics dans la fenetre du GamePad), seulement en vue GamePad.
+		bool touch_down = touch.count > 0 && view == VIEW_GAMEPAD;
 		u32 tx_pos = touch_down ? touch.touches[0].x : touch_last_x;
 		u32 ty_pos = touch_down ? touch.touches[0].y : touch_last_y;
 		if (touch_down != touch_was_down || (touch_down && (tx_pos != touch_last_x || ty_pos != touch_last_y)))
